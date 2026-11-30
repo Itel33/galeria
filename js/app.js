@@ -10,6 +10,8 @@ const initialLoaderRetry = document.querySelector("#initial-loader-retry");
 const backgroundLayers = document.querySelectorAll(".photo-backdrop-layer");
 const gallerySection = document.querySelector(".gallery-section");
 const categoryTitle = document.querySelector(".category-title");
+const heroCategoryTitle = document.querySelector("#hero-category-title");
+const heroCategoryLogo = document.querySelector("#hero-category-logo");
 const collectionTools = document.querySelector("#collection-tools");
 const categoryButtons = document.querySelectorAll(".category-button");
 const MOST_LIKED_CATEGORY_KEY = "__most-liked";
@@ -40,6 +42,10 @@ let categoryRenderVersion = 0;
 let photoOrderingAvailable = true;
 let categoryOrderingAvailable = true;
 let cameraMetadataAvailable = true;
+let categoryPresentationAvailable = true;
+let defaultCategorySettings = null;
+let defaultCategorySettingsAvailable = false;
+let defaultCategoryRotationTimeout = null;
 let heroPortraitLimit = window.matchMedia("(max-width: 700px)").matches ? 2 : 3;
 const imageDimensionsCache = new Map();
 const photoPaletteCache = new Map();
@@ -59,8 +65,26 @@ const statisticsCategories = document.querySelector("#statistics-categories");
 const statisticsTopPhotos = document.querySelector("#statistics-top-photos");
 const statisticsStatus = document.querySelector("#statistics-status");
 const uploadForm = document.querySelector("#upload-form");
+const convertExistingPhotosButton = document.querySelector("#convert-existing-photos");
 const editForm = document.querySelector("#edit-form");
 const editCategorySelect = document.querySelector("#edit-category");
+const mergeSourceSelect = document.querySelector("#merge-source-category");
+const mergeTargetSelect = document.querySelector("#merge-target-category");
+const mergeCategoryButton = document.querySelector("#merge-category-button");
+const presentationCategorySelect = document.querySelector("#presentation-category");
+const presentationTitleInput = document.querySelector("#presentation-title");
+const presentationLogoFile = document.querySelector("#presentation-logo-file");
+const presentationLogoPreviewImage = document.querySelector("#presentation-logo-preview-image");
+const presentationLogoPreviewMessage = document.querySelector("#presentation-logo-preview-message");
+const removePresentationLogoButton = document.querySelector("#remove-presentation-logo");
+const savePresentationButton = document.querySelector("#save-presentation");
+const presentationSchemaWarning = document.querySelector("#presentation-schema-warning");
+const defaultCategorySelect = document.querySelector("#default-category");
+const rotateDefaultCategoryToggle = document.querySelector("#rotate-default-category");
+const saveDefaultCategoryButton = document.querySelector("#save-default-category");
+const defaultCategoryRotationHelp = document.querySelector("#default-category-rotation-help");
+const defaultCategorySchemaWarning = document.querySelector("#default-category-schema-warning");
+const defaultCategoryStatus = document.querySelector("#default-category-status");
 const photoManager = document.querySelector("#photo-manager");
 const uploadFiles = document.querySelector("#upload-files");
 const selectedFiles = document.querySelector("#selected-files");
@@ -68,10 +92,77 @@ let selectedObjectUrls = [];
 let selectedFileDetails = new Map();
 let selectedFilePage = 0;
 const selectedFilePageSize = 20;
+let presentationLogoPreviewUrl = "";
+let removeCurrentPresentationLogo = false;
 const lightbox = document.querySelector("#lightbox");
 const lightboxImage = document.querySelector("#lightbox-image");
 const lightboxCaption = document.querySelector("#lightbox-caption");
 let lightboxIndex = 0;
+const adminToggle = document.querySelector("#admin-toggle");
+const adminCloseButton = document.querySelector("#admin-close");
+const adminLogoutButton = document.querySelector("#logout-button");
+const adminTabButtons = document.querySelectorAll(".admin-tab");
+const adminViews = document.querySelectorAll("[data-admin-view]");
+const webpMaxDimension = 2560;
+const webpQuality = 0.82;
+
+function storageImageUrl(storagePath) {
+	if (!storagePath || !supabaseClient) return storagePath;
+	const { data } = supabaseClient.storage.from("gallery").getPublicUrl(storagePath);
+	return data.publicUrl;
+}
+
+async function convertImageToWebP(file) {
+	let image;
+	let objectUrl;
+	try {
+		if (typeof createImageBitmap === "function") {
+			image = await createImageBitmap(file);
+		} else {
+			objectUrl = URL.createObjectURL(file);
+			image = await new Promise((resolve, reject) => {
+				const source = new Image();
+				source.onload = () => resolve(source);
+				source.onerror = () => reject(new Error("El navegador no pudo leer el archivo."));
+				source.src = objectUrl;
+			});
+		}
+
+		const imageWidth = image.width || image.naturalWidth;
+		const imageHeight = image.height || image.naturalHeight;
+		if (!imageWidth || !imageHeight) {
+			throw new Error("No se pudieron leer las dimensiones de la imagen.");
+		}
+		const scale = Math.min(1, webpMaxDimension / Math.max(imageWidth, imageHeight));
+		if (file.type.toLowerCase() === "image/webp" && scale === 1) return file;
+
+		const canvas = document.createElement("canvas");
+		canvas.width = Math.max(1, Math.round(imageWidth * scale));
+		canvas.height = Math.max(1, Math.round(imageHeight * scale));
+		const context = canvas.getContext("2d");
+		if (!context) {
+			throw new Error("No se pudo preparar la imagen para convertirla.");
+		}
+		context.drawImage(image, 0, 0, canvas.width, canvas.height);
+
+		const webpBlob = await new Promise((resolve) => canvas.toBlob(resolve, "image/webp", webpQuality));
+		if (!webpBlob || webpBlob.type !== "image/webp") {
+			throw new Error("Este navegador no pudo codificar imágenes WebP.");
+		}
+
+		const baseName = file.name.replace(/\.[^.]+$/, "") || "foto";
+		return new File([webpBlob], `${baseName}.webp`, {
+			type: "image/webp",
+			lastModified: file.lastModified
+		});
+	} catch (error) {
+		const reason = error instanceof Error ? error.message : String(error);
+		throw new Error(`No se pudo convertir "${file.name}" a WebP: ${reason}`);
+	} finally {
+		if (image && typeof image.close === "function") image.close();
+		if (objectUrl) URL.revokeObjectURL(objectUrl);
+	}
+}
 
 if ("IntersectionObserver" in window && gallerySection) {
 	const galleryRevealObserver = new IntersectionObserver(([entry]) => {
@@ -92,6 +183,25 @@ function updateCategoryNavOverflow() {
 	const maxScrollLeft = categoryNav.scrollWidth - categoryNav.clientWidth;
 	categoryBar.classList.toggle("has-left-overflow", categoryNav.scrollLeft > 1);
 	categoryBar.classList.toggle("has-right-overflow", maxScrollLeft - categoryNav.scrollLeft > 1);
+}
+
+function setAdminView(viewName) {
+	adminTabButtons.forEach((button) => {
+		const isActive = button.dataset.adminTab === viewName;
+		button.classList.toggle("active", isActive);
+		button.setAttribute("aria-selected", String(isActive));
+		button.tabIndex = isActive ? 0 : -1;
+	});
+	adminViews.forEach((view) => {
+		view.classList.toggle("hidden", view.dataset.adminView !== viewName);
+	});
+}
+
+function closeAdminPanel() {
+	adminPanel.classList.remove("open");
+	adminPanel.setAttribute("aria-hidden", "true");
+	document.body.classList.remove("admin-open");
+	adminToggle.focus();
 }
 
 categoryNav.addEventListener("scroll", updateCategoryNavOverflow, { passive: true });
@@ -365,16 +475,249 @@ function addCategoryToControls(categoryKey, categoryName) {
 	});
 }
 
+function renderMergeCategoryOptions() {
+	const selectedSource = mergeSourceSelect.value;
+	const selectedTarget = mergeTargetSelect.value;
+	const categoryNames = new Map();
+	cloudPhotos.forEach((photo) => {
+		if (!categoryNames.has(photo.category)) {
+			categoryNames.set(photo.category, photo.category_name || photo.category);
+		}
+	});
+
+	const sourceOptions = [...categoryNames].map(([category, name]) => new Option(name, category));
+	mergeSourceSelect.replaceChildren(
+		new Option(sourceOptions.length ? "Seleccioná la temática que se mueve" : "No hay temáticas para unificar", ""),
+		...sourceOptions
+	);
+	mergeSourceSelect.value = categoryNames.has(selectedSource) ? selectedSource : "";
+	mergeSourceSelect.disabled = !sourceOptions.length;
+
+	const targetOptions = [...categoryNames]
+		.filter(([category]) => category !== mergeSourceSelect.value)
+		.map(([category, name]) => new Option(name, category));
+	mergeTargetSelect.replaceChildren(
+		new Option(targetOptions.length ? "Seleccioná la temática que se conserva" : "Elegí otra temática como destino", ""),
+		...targetOptions
+	);
+	mergeTargetSelect.value = categoryNames.has(selectedTarget) && selectedTarget !== mergeSourceSelect.value
+		? selectedTarget
+		: "";
+	mergeTargetSelect.disabled = !targetOptions.length;
+	mergeCategoryButton.disabled = !mergeSourceSelect.value
+		|| !mergeTargetSelect.value
+		|| mergeSourceSelect.value === mergeTargetSelect.value;
+}
+
+function releasePresentationLogoPreview() {
+	if (presentationLogoPreviewUrl) URL.revokeObjectURL(presentationLogoPreviewUrl);
+	presentationLogoPreviewUrl = "";
+	presentationLogoPreviewImage.removeAttribute("src");
+	presentationLogoPreviewImage.hidden = true;
+	presentationLogoPreviewMessage.hidden = false;
+}
+
+function renderCategoryPresentationForm() {
+	const selectedCategory = presentationCategorySelect.value;
+	const categoryNames = new Map();
+	cloudPhotos.forEach((photo) => {
+		if (!categoryNames.has(photo.category)) categoryNames.set(photo.category, photo.category_name || photo.category);
+	});
+
+	const options = [...categoryNames].map(([category, name]) => new Option(name, category));
+	presentationCategorySelect.replaceChildren(
+		new Option(options.length ? "Seleccioná una temática" : "No hay temáticas disponibles", ""),
+		...options
+	);
+	const nextCategory = categoryNames.has(selectedCategory) ? selectedCategory : options[0]?.value || "";
+	presentationCategorySelect.value = nextCategory;
+
+	const categoryPhoto = cloudPhotos.find((photo) => photo.category === nextCategory);
+	const categoryName = categoryPhoto?.category_name || nextCategory;
+	presentationTitleInput.value = categoryPhoto?.category_title || "";
+	presentationTitleInput.placeholder = categoryName
+		? `Vacío = usar "${categoryName}"`
+		: "Título de la temática";
+	presentationLogoFile.value = "";
+	removeCurrentPresentationLogo = false;
+	releasePresentationLogoPreview();
+
+	if (categoryPhoto?.category_logo_path) {
+		presentationLogoPreviewImage.src = storageImageUrl(categoryPhoto.category_logo_path);
+		presentationLogoPreviewImage.alt = `Logo actual de ${categoryName}`;
+		presentationLogoPreviewImage.hidden = false;
+		presentationLogoPreviewMessage.hidden = true;
+		removePresentationLogoButton.hidden = false;
+	} else {
+		presentationLogoPreviewMessage.textContent = "No hay logo; se mostrará el título.";
+		removePresentationLogoButton.hidden = true;
+	}
+
+	const disabled = !nextCategory || !categoryPresentationAvailable;
+	presentationCategorySelect.disabled = !options.length;
+	presentationTitleInput.disabled = disabled;
+	presentationLogoFile.disabled = disabled;
+	savePresentationButton.disabled = disabled;
+	presentationSchemaWarning.hidden = categoryPresentationAvailable;
+}
+
+function renderDefaultCategoryRotationHelp() {
+	const categoryCount = new Set(cloudPhotos.map((photo) => photo.category)).size;
+	if (rotateDefaultCategoryToggle.checked) {
+		defaultCategoryRotationHelp.textContent = categoryCount > 1
+			? "La temática elegida se mostrará durante las primeras 24 horas. Después cambiará aleatoriamente cada 24 horas, igual para todos los visitantes."
+			: "Agregá al menos dos temáticas para activar la rotación.";
+		return;
+	}
+	defaultCategoryRotationHelp.textContent = "La temática elegida quedará fija para todos los visitantes hasta que la cambies.";
+}
+
+function renderDefaultCategoryForm() {
+	const selectedCategory = defaultCategorySelect.value;
+	const categoryNames = new Map();
+	cloudPhotos.forEach((photo) => {
+		if (!categoryNames.has(photo.category)) categoryNames.set(photo.category, photo.category_name || photo.category);
+	});
+
+	const options = [...categoryNames].map(([category, name]) => new Option(name, category));
+	defaultCategorySelect.replaceChildren(
+		new Option(options.length ? "Seleccioná la temática inicial" : "No hay temáticas disponibles", ""),
+		...options
+	);
+	const nextCategory = categoryNames.has(selectedCategory)
+		? selectedCategory
+		: categoryNames.has(defaultCategorySettings?.default_category)
+			? defaultCategorySettings.default_category
+			: options[0]?.value || "";
+	defaultCategorySelect.value = nextCategory;
+
+	const settingsUnavailable = !defaultCategorySettingsAvailable;
+	defaultCategorySelect.disabled = settingsUnavailable || !options.length;
+	rotateDefaultCategoryToggle.disabled = settingsUnavailable || categoryNames.size < 2;
+	saveDefaultCategoryButton.disabled = settingsUnavailable || !nextCategory;
+	defaultCategorySchemaWarning.hidden = defaultCategorySettingsAvailable;
+	renderDefaultCategoryRotationHelp();
+}
+
+async function loadDefaultCategorySettings() {
+	if (!supabaseClient) {
+		defaultCategorySettings = null;
+		defaultCategorySettingsAvailable = false;
+		renderDefaultCategoryForm();
+		return false;
+	}
+
+	const { data, error } = await supabaseClient
+		.from("gallery_settings")
+		.select("default_category, rotate_every_24_hours, rotation_started_at")
+		.eq("id", 1)
+		.maybeSingle();
+	if (error || !data) {
+		defaultCategorySettings = null;
+		defaultCategorySettingsAvailable = false;
+		defaultCategorySchemaWarning.textContent = error
+			? "Ejecutá el supabase-setup.sql actualizado en Supabase antes de configurar la temática inicial."
+			: "No se encontró la configuración inicial. Volvé a ejecutar el supabase-setup.sql actualizado en Supabase.";
+		console.warn("No se pudo cargar la configuración de la temática inicial.", error || new Error("Falta la fila de configuración."));
+		renderDefaultCategoryForm();
+		return false;
+	}
+
+	defaultCategorySettings = data;
+	defaultCategorySettingsAvailable = true;
+	defaultCategorySelect.value = data.default_category;
+	rotateDefaultCategoryToggle.checked = data.rotate_every_24_hours;
+	defaultCategoryStatus.textContent = "";
+	renderDefaultCategoryForm();
+	scheduleDefaultCategoryRotation();
+	return true;
+}
+
+async function getActiveDefaultCategory(fallbackCategory) {
+	if (!supabaseClient) return fallbackCategory;
+	const { data, error } = await supabaseClient.rpc("get_active_default_category");
+	if (error) {
+		console.warn("No se pudo resolver la temática predeterminada; se usará la primera disponible.", error);
+		return fallbackCategory;
+	}
+	return typeof data === "string" && categories[data] ? data : fallbackCategory;
+}
+
+function scheduleDefaultCategoryRotation() {
+	if (defaultCategoryRotationTimeout !== null) {
+		clearTimeout(defaultCategoryRotationTimeout);
+		defaultCategoryRotationTimeout = null;
+	}
+	if (!defaultCategorySettingsAvailable || !defaultCategorySettings?.rotate_every_24_hours) return;
+	if (new Set(cloudPhotos.map((photo) => photo.category)).size < 2) return;
+
+	const rotationStartedAt = Date.parse(defaultCategorySettings.rotation_started_at);
+	if (!Number.isFinite(rotationStartedAt)) {
+		console.warn("No se pudo programar la rotación: la fecha de inicio guardada no es válida.");
+		return;
+	}
+	const dayMilliseconds = 24 * 60 * 60 * 1000;
+	const elapsed = Math.max(0, Date.now() - rotationStartedAt);
+	const delay = dayMilliseconds - (elapsed % dayMilliseconds) + 1000;
+	defaultCategoryRotationTimeout = setTimeout(async () => {
+		if (!await loadDefaultCategorySettings() || !defaultCategorySettings?.rotate_every_24_hours) return;
+		const fallbackCategory = defaultCategorySelect.value || currentCategory;
+		const activeCategory = await getActiveDefaultCategory(fallbackCategory);
+		if (categories[activeCategory] && activeCategory !== currentCategory) {
+			await renderCategory(activeCategory);
+		}
+	}, delay);
+}
+
+async function saveDefaultCategorySettings() {
+	const category = defaultCategorySelect.value;
+	if (!supabaseClient || !defaultCategorySettingsAvailable || !category) {
+		defaultCategoryStatus.textContent = "Elegí una temática y comprobá que la configuración de Supabase esté disponible.";
+		return;
+	}
+	if (!cloudPhotos.some((photo) => photo.category === category)) {
+		defaultCategoryStatus.textContent = "La temática seleccionada ya no está disponible.";
+		return;
+	}
+
+	saveDefaultCategoryButton.disabled = true;
+	defaultCategoryStatus.textContent = "Guardando configuración...";
+	try {
+		const { error } = await supabaseClient.rpc("save_gallery_default_settings", {
+			p_default_category: category,
+			p_rotate_every_24_hours: rotateDefaultCategoryToggle.checked
+		});
+		if (error) throw error;
+
+		if (!await loadDefaultCategorySettings()) {
+			defaultCategoryStatus.textContent = "Se guardó la configuración, pero no se pudo volver a cargar. Recargá la página para verificarla.";
+			return;
+		}
+		const activeCategory = await getActiveDefaultCategory(category);
+		if (categories[activeCategory] && activeCategory !== currentCategory) {
+			await renderCategory(activeCategory);
+		}
+		defaultCategoryStatus.textContent = rotateDefaultCategoryToggle.checked
+			? "Configuración guardada. La temática inicial cambiará aleatoriamente cada 24 horas."
+			: "Configuración guardada. La temática elegida quedará fija.";
+	} catch (error) {
+		defaultCategoryStatus.textContent = `No se pudo guardar la configuración: ${error instanceof Error ? error.message : String(error)}`;
+	} finally {
+		saveDefaultCategoryButton.disabled = !defaultCategorySettingsAvailable || !defaultCategorySelect.value;
+	}
+}
+
 async function loadCloudPhotos() {
 	if (!supabaseClient) return;
 
 	let { data, error } = await supabaseClient
 		.from("photos")
-		.select("id, category, category_name, display_name, camera_model, instagram_url, file_name, storage_path, likes_count, sort_order, category_order")
+		.select("id, category, category_name, category_title, category_logo_path, display_name, camera_model, instagram_url, file_name, storage_path, likes_count, sort_order, category_order")
 		.order("category_order", { ascending: true })
 		.order("category", { ascending: true })
 		.order("sort_order", { ascending: true })
 		.order("created_at", { ascending: true });
+	categoryPresentationAvailable = !error;
 	cameraMetadataAvailable = !error;
 	photoOrderingAvailable = !error;
 	categoryOrderingAvailable = !error;
@@ -388,6 +731,7 @@ async function loadCloudPhotos() {
 			.order("created_at", { ascending: true });
 		if (!fallback.error) {
 			data = fallback.data;
+			categoryPresentationAvailable = false;
 			cameraMetadataAvailable = true;
 			photoOrderingAvailable = true;
 			categoryOrderingAvailable = true;
@@ -400,6 +744,7 @@ async function loadCloudPhotos() {
 				.order("created_at", { ascending: true });
 			if (!photoOrderFallback.error) {
 				data = photoOrderFallback.data;
+				categoryPresentationAvailable = false;
 				cameraMetadataAvailable = true;
 				photoOrderingAvailable = true;
 				categoryOrderingAvailable = false;
@@ -410,6 +755,7 @@ async function loadCloudPhotos() {
 					.order("created_at", { ascending: true });
 				if (minimal.error) throw minimal.error;
 				data = minimal.data;
+				categoryPresentationAvailable = false;
 				cameraMetadataAvailable = false;
 				photoOrderingAvailable = false;
 				categoryOrderingAvailable = false;
@@ -418,6 +764,9 @@ async function loadCloudPhotos() {
 	}
 	if (!data) return;
 	cloudPhotos = data;
+	renderMergeCategoryOptions();
+	renderCategoryPresentationForm();
+	renderDefaultCategoryForm();
 	renderPhotoManager();
 	if (!data.length) {
 		refreshMostLikedCategory();
@@ -433,6 +782,9 @@ async function loadCloudPhotos() {
 			const fallback = categories[photo.category] || { name: photo.category_name || photo.category, folder: photo.category, photos: [] };
 			cloudCategories[photo.category] = {
 				...fallback,
+				categoryTitle: photo.category_title || "",
+				categoryLogoPath: photo.category_logo_path || "",
+				categoryLogoUrl: photo.category_logo_path ? storageImageUrl(photo.category_logo_path) : "",
 				categoryOrder: photo.category_order ?? orderedCategoryKeys.length - 1,
 				photos: [...fallback.photos],
 				cloudUrls: { ...(fallback.cloudUrls || {}) },
@@ -443,9 +795,9 @@ async function loadCloudPhotos() {
 				instagram: { ...(fallback.instagram || {}) }
 			};
 		}
-		const { data: publicFile } = supabaseClient.storage.from("gallery").getPublicUrl(photo.storage_path);
+		const publicFileUrl = storageImageUrl(photo.storage_path);
 		if (!cloudCategories[photo.category].photos.includes(photo.file_name)) cloudCategories[photo.category].photos.push(photo.file_name);
-		cloudCategories[photo.category].cloudUrls[photo.file_name] = publicFile.publicUrl;
+		cloudCategories[photo.category].cloudUrls[photo.file_name] = publicFileUrl;
 		cloudCategories[photo.category].displayNames = cloudCategories[photo.category].displayNames || {};
 		cloudCategories[photo.category].displayNames[photo.file_name] = photo.display_name || photo.file_name;
 		cloudCategories[photo.category].cameraModels = cloudCategories[photo.category].cameraModels || {};
@@ -460,6 +812,173 @@ async function loadCloudPhotos() {
 	categories = { ...categories, ...cloudCategories };
 	applyCategoryOrder(orderedCategoryKeys);
 	refreshMostLikedCategory();
+	renderDefaultCategoryForm();
+	scheduleDefaultCategoryRotation();
+}
+
+async function mergeCategories() {
+	const sourceCategory = mergeSourceSelect.value;
+	const targetCategory = mergeTargetSelect.value;
+	const sourcePhotos = cloudPhotos.filter((photo) => photo.category === sourceCategory);
+	const targetPhotos = cloudPhotos.filter((photo) => photo.category === targetCategory);
+	if (!sourceCategory || !targetCategory || sourceCategory === targetCategory || !sourcePhotos.length || !targetPhotos.length) return;
+	const sourceName = sourcePhotos[0].category_name || sourceCategory;
+	const targetName = targetPhotos[0].category_name || targetCategory;
+	const sourceLogoPath = sourcePhotos[0].category_logo_path || "";
+	const targetLogoPath = targetPhotos[0].category_logo_path || "";
+	const confirmation = `¿Mover ${sourcePhotos.length} foto(s) de "${sourceName}" a "${targetName}"? Se conservarán las imágenes y metadatos, y las fotos quedarán después de las que ya están en el destino. "${sourceName}" desaparecerá al quedar vacía. Esta acción no se puede deshacer desde el panel.`;
+	if (!window.confirm(confirmation)) return;
+
+	mergeCategoryButton.disabled = true;
+	mergeSourceSelect.disabled = true;
+	mergeTargetSelect.disabled = true;
+	adminStatus.textContent = `Moviendo "${sourceName}" a "${targetName}"...`;
+	let mergeCompleted = false;
+	let galleryRefreshed = false;
+	try {
+		const { data: mergedCount, error } = await supabaseClient.rpc("merge_photos_between_categories", {
+			p_source_category: sourceCategory,
+			p_target_category: targetCategory
+		});
+		if (error) {
+			adminStatus.textContent = `No se pudieron unificar las temáticas: ${error.message}. Comprueba que ejecutaste el supabase-setup.sql actualizado en Supabase.`;
+			return;
+		}
+
+		mergeCompleted = true;
+		const logoCleanupWarning = sourceLogoPath && sourceLogoPath !== targetLogoPath
+			? await removeUnusedCategoryLogo(sourceLogoPath)
+			: "";
+		const categoryToRender = currentCategory === sourceCategory ? targetCategory : currentCategory;
+		pendingCategoryOrder = null;
+		pendingPhotoOrders.delete(sourceCategory);
+		try {
+			delete categories[sourceCategory];
+			[...categoryNav.querySelectorAll(".category-button")]
+				.find((button) => button.dataset.category === sourceCategory)
+				?.remove();
+			["#upload-category", "#edit-category"].forEach((selector) => {
+				[...document.querySelector(selector).options]
+					.find((option) => option.value === sourceCategory)
+					?.remove();
+			});
+			await loadCloudPhotos();
+			galleryRefreshed = true;
+			await renderCategory(categoryToRender);
+			adminStatus.textContent = `${Number(mergedCount) || sourcePhotos.length} foto(s) de "${sourceName}" unificadas en "${targetName}". No se modificaron los archivos de imagen.${logoCleanupWarning}`;
+		} catch (refreshError) {
+			if (currentCategory === sourceCategory) await renderCategory(targetCategory);
+			adminStatus.textContent = `La unificación se completó, pero no se pudo actualizar la galería: ${refreshError instanceof Error ? refreshError.message : String(refreshError)}. Recargá la página para ver los cambios.`;
+		}
+	} catch (error) {
+		adminStatus.textContent = `No se pudieron unificar las temáticas: ${error instanceof Error ? error.message : String(error)}. Comprueba que ejecutaste el supabase-setup.sql actualizado en Supabase.`;
+	} finally {
+		if (mergeCompleted && !galleryRefreshed) {
+			mergeSourceSelect.replaceChildren(new Option("Recargá la página para ver las temáticas", ""));
+			mergeTargetSelect.replaceChildren(new Option("Recargá la página para ver las temáticas", ""));
+			mergeSourceSelect.disabled = true;
+			mergeTargetSelect.disabled = true;
+			mergeCategoryButton.disabled = true;
+		} else {
+			renderMergeCategoryOptions();
+		}
+	}
+}
+
+async function removeUnusedCategoryLogo(storagePath) {
+	if (!storagePath) return "";
+	try {
+		const { data, error } = await supabaseClient
+			.from("photos")
+			.select("id")
+			.eq("category_logo_path", storagePath)
+			.limit(1);
+		if (error) return ` No se pudo comprobar si el logo anterior sigue en uso: ${error.message}`;
+		if (data.length) return "";
+		const { error: removeError } = await supabaseClient.storage.from("gallery").remove([storagePath]);
+		return removeError ? ` No se pudo borrar el logo anterior de Storage: ${removeError.message}` : "";
+	} catch (error) {
+		return ` No se pudo limpiar el logo anterior: ${error instanceof Error ? error.message : String(error)}`;
+	}
+}
+
+async function saveCategoryPresentation() {
+	const category = presentationCategorySelect.value;
+	if (!category) {
+		adminStatus.textContent = "Seleccioná una temática.";
+		return;
+	}
+	if (!categoryPresentationAvailable) {
+		adminStatus.textContent = "Ejecutá primero el supabase-setup.sql actualizado para guardar títulos y logos.";
+		return;
+	}
+
+	const categoryPhotos = cloudPhotos.filter((photo) => photo.category === category);
+	if (!categoryPhotos.length) {
+		adminStatus.textContent = "La temática seleccionada ya no está disponible. Actualizá la galería e inténtalo de nuevo.";
+		return;
+	}
+	const categoryName = categoryPhotos[0].category_name || category;
+	const previousLogoPath = categoryPhotos[0].category_logo_path || "";
+	const logoFile = presentationLogoFile.files[0] || null;
+	if (logoFile && !logoFile.type.startsWith("image/")) {
+		adminStatus.textContent = "El archivo del logo debe ser una imagen.";
+		return;
+	}
+
+	savePresentationButton.disabled = true;
+	adminStatus.textContent = `Guardando título y logo de "${categoryName}"...`;
+	let uploadedLogoPath = "";
+	let nextLogoPath = removeCurrentPresentationLogo ? null : previousLogoPath || null;
+	try {
+		if (logoFile) {
+			const extension = logoFile.name.match(/\.([a-z0-9]+)$/i)?.[1]?.toLowerCase() || "img";
+			const candidatePath = `category-logos/${Date.now()}-${Math.random().toString(36).slice(2, 10)}.${extension}`;
+			const { error: uploadError } = await supabaseClient.storage.from("gallery").upload(candidatePath, logoFile, {
+				upsert: false,
+				cacheControl: "31536000",
+				contentType: logoFile.type
+			});
+			if (uploadError) throw uploadError;
+			uploadedLogoPath = candidatePath;
+			nextLogoPath = candidatePath;
+		}
+
+		const { error } = await supabaseClient
+			.from("photos")
+			.update({
+				category_title: presentationTitleInput.value.trim() || null,
+				category_logo_path: nextLogoPath
+			})
+			.eq("category", category);
+		if (error) throw error;
+	} catch (error) {
+		let cleanupMessage = "";
+		if (uploadedLogoPath) {
+			try {
+				const { error: cleanupError } = await supabaseClient.storage.from("gallery").remove([uploadedLogoPath]);
+				if (cleanupError) cleanupMessage = ` No se pudo borrar el logo nuevo que quedó sin guardar: ${cleanupError.message}`;
+			} catch (cleanupError) {
+				cleanupMessage = ` No se pudo limpiar el logo nuevo que quedó sin guardar: ${cleanupError instanceof Error ? cleanupError.message : String(cleanupError)}`;
+			}
+		}
+		adminStatus.textContent = `No se pudieron guardar el título y el logo: ${error instanceof Error ? error.message : String(error)}.${cleanupMessage}`;
+		savePresentationButton.disabled = false;
+		return;
+	}
+
+	let warning = "";
+	if (previousLogoPath && previousLogoPath !== nextLogoPath) {
+		warning = await removeUnusedCategoryLogo(previousLogoPath);
+	}
+	try {
+		await loadCloudPhotos();
+		if (currentCategory === category) await renderCategory(category);
+	} catch (error) {
+		warning += ` No se pudo actualizar la vista: ${error instanceof Error ? error.message : String(error)}. Recargá la página para ver los cambios.`;
+	}
+	adminStatus.textContent = `Título y logo de "${categoryName}" guardados.${warning}`;
+	savePresentationButton.disabled = !categoryPresentationAvailable;
 }
 
 function refreshMostLikedCategory() {
@@ -469,7 +988,7 @@ function refreshMostLikedCategory() {
 		.sort((left, right) => right.likes - left.likes || left.index - right.index)
 		.slice(0, 7);
 	const category = {
-		name: "Top 7 más likeadas",
+		name: "Top",
 		folder: "",
 		photos: [],
 		cloudUrls: {},
@@ -482,9 +1001,9 @@ function refreshMostLikedCategory() {
 
 	topPhotos.forEach(({ photo, likes }, index) => {
 		const photoKey = String(photo.id);
-		const { data: publicFile } = supabaseClient.storage.from("gallery").getPublicUrl(photo.storage_path);
+		const publicFileUrl = storageImageUrl(photo.storage_path);
 		category.photos.push(photoKey);
-		category.cloudUrls[photoKey] = publicFile.publicUrl;
+		category.cloudUrls[photoKey] = publicFileUrl;
 		category.displayNames[photoKey] = photo.display_name || photo.file_name;
 		category.cameraModels[photoKey] = photo.camera_model || "";
 		category.cloudIds[photoKey] = photo.id;
@@ -500,7 +1019,7 @@ function refreshMostLikedCategory() {
 		mostLikedButton.className = "category-button";
 		mostLikedButton.type = "button";
 		mostLikedButton.dataset.category = MOST_LIKED_CATEGORY_KEY;
-		mostLikedButton.textContent = "Top Likes";
+		mostLikedButton.textContent = "Top";
 		mostLikedButton.addEventListener("click", () => renderCategory(MOST_LIKED_CATEGORY_KEY));
 	}
 	categoryNav.appendChild(mostLikedButton);
@@ -615,10 +1134,10 @@ function renderPhotoManager() {
 			<button type="button" class="delete-category" data-category="${escapeHtml(category)}">Borrar toda la temática</button>
 			<button type="button" class="save-photo-order" data-category="${escapeHtml(category)}" ${photoOrderingAvailable ? "" : "disabled"}>Guardar orden</button>
 			${orderedPhotosForCategory(category, group.photos).map((photo) => {
-				const { data: publicFile } = supabaseClient.storage.from("gallery").getPublicUrl(photo.storage_path);
+				const publicFileUrl = storageImageUrl(photo.storage_path);
 				return `<div class="photo-manager-item" data-id="${photo.id}">
 					<button type="button" class="photo-order-handle" aria-label="Arrastrar para ordenar" title="Arrastra para cambiar el orden">⠿</button>
-					<img src="${publicFile.publicUrl}" alt="" loading="lazy" decoding="async">
+					<img src="${publicFileUrl}" alt="" loading="lazy" decoding="async">
 					<div class="photo-manager-fields">
 						<small title="Archivo original: ${escapeHtml(photo.file_name)}">${escapeHtml(photo.camera_model || photo.file_name)}</small>
 						<input class="photo-name-input" aria-label="Nombre de la foto" value="${escapeHtml(photo.display_name || photo.file_name)}" data-id="${photo.id}">
@@ -864,8 +1383,105 @@ async function saveAllAdminChanges() {
 	adminStatus.textContent = "Todos los cambios se guardaron correctamente.";
 }
 
+async function optimizeExistingPhotos() {
+	convertExistingPhotosButton.disabled = true;
+	try {
+		const photos = [];
+		const pageSize = 100;
+		for (let offset = 0; ; offset += pageSize) {
+			const { data, error } = await supabaseClient
+				.from("photos")
+				.select("id, category, file_name, storage_path")
+				.order("id", { ascending: true })
+				.range(offset, offset + pageSize - 1);
+			if (error) throw error;
+			photos.push(...data);
+			if (data.length < pageSize) break;
+		}
+
+		if (!photos.length) {
+			adminStatus.textContent = "No hay fotos guardadas para optimizar.";
+			return;
+		}
+		if (!window.confirm(`Se revisarán ${photos.length} foto(s). Esto descargará los archivos guardados y consumirá transferencia. Las imágenes mayores a ${webpMaxDimension}px se reducirán con calidad ${Math.round(webpQuality * 100)}; las que ya estén dentro del límite no se volverán a codificar. Cada reemplazo se hará solo después de confirmar que el nuevo WebP quedó guardado y vinculado. ¿Continuar?`)) return;
+
+		const bucket = supabaseClient.storage.from("gallery");
+		let optimizedCount = 0;
+		let unchangedCount = 0;
+		const failures = [];
+		for (const [index, photo] of photos.entries()) {
+			adminStatus.textContent = `Revisando foto ${index + 1} de ${photos.length}...`;
+			let convertedPath = "";
+			let uploaded = false;
+			let databaseUpdated = false;
+			try {
+				const { data: originalBlob, error: downloadError } = await bucket.download(photo.storage_path);
+				if (downloadError) throw downloadError;
+				if (!originalBlob) throw new Error("No se recibió el archivo original.");
+
+				const sourceFile = new File([originalBlob], photo.file_name || `foto-${photo.id}`, {
+					type: originalBlob.type || "application/octet-stream"
+				});
+				const webpFile = await convertImageToWebP(sourceFile);
+				if (webpFile === sourceFile && /\.webp$/i.test(photo.storage_path)) {
+					unchangedCount += 1;
+					continue;
+				}
+				convertedPath = `${photo.category}/${Date.now()}-${photo.id}-${Math.random().toString(36).slice(2, 10)}.webp`;
+
+				const { error: uploadError } = await bucket.upload(convertedPath, webpFile, {
+					upsert: false,
+					cacheControl: "31536000",
+					contentType: "image/webp"
+				});
+				if (uploadError) throw uploadError;
+				uploaded = true;
+
+				const { error: updateError } = await supabaseClient
+					.from("photos")
+					.update({ storage_path: convertedPath })
+					.eq("id", photo.id)
+					.select("id")
+					.single();
+				if (updateError) throw updateError;
+				databaseUpdated = true;
+				optimizedCount += 1;
+
+				const { error: removeError } = await bucket.remove([photo.storage_path]);
+				if (removeError) throw new Error(`El registro ya apunta al WebP, pero no se pudo borrar el original: ${removeError.message}`);
+			} catch (error) {
+				const message = error instanceof Error ? error.message : String(error);
+				const state = databaseUpdated
+					? " El registro ya usa el WebP; el original se conserva."
+					: uploaded
+						? " El original se conserva; el WebP subido puede quedar sin vincular."
+						: " El original se conserva.";
+				failures.push(`${photo.file_name}: ${message}.${state}`);
+			}
+		}
+
+		let refreshError = "";
+		try {
+			await loadCloudPhotos();
+			await renderCategory(currentCategory);
+		} catch (error) {
+			refreshError = error instanceof Error ? error.message : String(error);
+		}
+
+		const failureSummary = failures.length
+			? ` Errores (${failures.length}): ${failures.slice(0, 5).join("; ")}${failures.length > 5 ? "; ..." : ""}`
+			: "";
+		adminStatus.textContent = `Optimización terminada: ${optimizedCount} optimizada(s), ${unchangedCount} ya estaban dentro del límite, ${failures.length} error(es).${failureSummary}${refreshError ? ` No se pudo actualizar la galería: ${refreshError}` : ""}`;
+	} catch (error) {
+		adminStatus.textContent = `No se pudo iniciar la optimización de fotos existentes: ${error instanceof Error ? error.message : String(error)}`;
+	} finally {
+		convertExistingPhotosButton.disabled = false;
+	}
+}
+
 async function deletePhoto(button) {
 	if (!window.confirm("¿Borrar esta foto definitivamente?")) return;
+	const photo = cloudPhotos.find((entry) => String(entry.id) === button.dataset.id);
 	const { error: storageError } = await supabaseClient.storage.from("gallery").remove([button.dataset.path]);
 	if (storageError) {
 		adminStatus.textContent = storageError.message;
@@ -874,8 +1490,10 @@ async function deletePhoto(button) {
 	const { error } = await supabaseClient.from("photos").delete().eq("id", button.dataset.id);
 	adminStatus.textContent = error ? error.message : "Foto borrada.";
 	if (!error) {
+		const logoWarning = await removeUnusedCategoryLogo(photo?.category_logo_path);
 		await loadCloudPhotos();
 		renderCategory(currentCategory);
+		adminStatus.textContent = `Foto borrada.${logoWarning}`;
 	}
 }
 
@@ -884,6 +1502,7 @@ async function deleteCategory(button) {
 	const categoryName = categories[category]?.name || category;
 	if (!window.confirm(`¿Borrar toda la temática "${categoryName}" y sus fotos?`)) return;
 	const photos = cloudPhotos.filter((photo) => photo.category === category);
+	const categoryLogoPath = photos[0]?.category_logo_path;
 	const { error: storageError } = await supabaseClient.storage.from("gallery").remove(photos.map((photo) => photo.storage_path));
 	if (storageError) {
 		adminStatus.textContent = storageError.message;
@@ -892,6 +1511,7 @@ async function deleteCategory(button) {
 	const { error } = await supabaseClient.from("photos").delete().eq("category", category);
 	adminStatus.textContent = error ? error.message : `Temática "${categoryName}" borrada.`;
 	if (!error) {
+		const logoWarning = await removeUnusedCategoryLogo(categoryLogoPath);
 		await loadCloudPhotos();
 		const categoryButton = document.querySelector(`.category-button[data-category="${category}"]`);
 		categoryButton?.remove();
@@ -899,6 +1519,7 @@ async function deleteCategory(button) {
 			[...document.querySelector(selector).options].find((option) => option.value === category)?.remove();
 		});
 		if (currentCategory === category) renderCategory("freestyle");
+		adminStatus.textContent = `Temática "${categoryName}" borrada.${logoWarning}`;
 	}
 }
 
@@ -1001,6 +1622,23 @@ async function renderCategory(categoryKey) {
 	const renderVersion = ++categoryRenderVersion;
 	currentCategory = categoryKey;
 	currentBackgroundPhoto = 0;
+	heroCategoryTitle.textContent = category.categoryTitle || category.name;
+	const categoryLogoPath = category.categoryLogoPath || "";
+	heroCategoryTitle.hidden = Boolean(categoryLogoPath);
+	if (categoryLogoPath) {
+		heroCategoryLogo.src = category.categoryLogoUrl || storageImageUrl(categoryLogoPath);
+		heroCategoryLogo.alt = `Logo de ${category.name}`;
+		heroCategoryLogo.hidden = false;
+		heroCategoryLogo.onerror = () => {
+			heroCategoryLogo.hidden = true;
+			if (currentCategory === categoryKey) heroCategoryTitle.hidden = false;
+		};
+	} else {
+		heroCategoryLogo.hidden = true;
+		heroCategoryLogo.removeAttribute("src");
+		heroCategoryLogo.alt = "";
+		heroCategoryLogo.onerror = null;
+	}
 	categoryTitle.textContent = category.name;
 	categoryTitle.classList.remove("title-enter");
 	void categoryTitle.offsetWidth;
@@ -1027,7 +1665,7 @@ async function renderCategory(categoryKey) {
 	heroTrack.innerHTML = "";
 	galleryTrack.innerHTML = category.photos.length ? category.photos.map((fileName, index) => {
 		return `<article class="photo-card">
-			<img class="photo-placeholder" src="${escapeHtml(imagePath(fileName))}" alt="Foto de ${escapeHtml(category.name)} ${index + 1}">
+			<img class="photo-placeholder" src="${escapeHtml(imagePath(fileName))}" alt="Foto de ${escapeHtml(category.name)} ${index + 1}" loading="lazy" decoding="async">
 			<div class="caption"><span>${String(index + 1).padStart(2, "0")}</span></div>
 		</article>`;
 	}).join("") : `<p class="empty-category">${categoryKey === MOST_LIKED_CATEGORY_KEY ? "Todavía no hay fotos con likes." : "Todavía no hay fotos en esta temática."}</p>`;
@@ -1040,7 +1678,7 @@ async function renderCategory(categoryKey) {
 	if (renderVersion !== categoryRenderVersion || currentCategory !== categoryKey) return;
 	heroGroups = nextHeroGroups;
 	const renderGroup = (group) => `<div class="hero-slide-group" data-count="${group.length}">${group.map((fileName, index) =>
-		`<div class="hero-slide-frame"><img class="hero-slide" src="${escapeHtml(imagePath(fileName))}" alt="Foto de ${escapeHtml(category.name)} ${index + 1}"></div>`
+		`<div class="hero-slide-frame"><img class="hero-slide" src="${escapeHtml(imagePath(fileName))}" alt="Foto de ${escapeHtml(category.name)} ${index + 1}" loading="eager" decoding="async"></div>`
 	).join("")}</div>`;
 	heroTrack.innerHTML = heroGroups.map(renderGroup).join("") + renderGroup(heroGroups[0]);
 	currentHeroSlide = 0;
@@ -1075,6 +1713,10 @@ lightbox.addEventListener("click", (event) => {
 	if (event.target === lightbox) closeLightbox();
 });
 document.addEventListener("keydown", (event) => {
+	if (event.key === "Escape" && adminPanel.classList.contains("open")) {
+		closeAdminPanel();
+		return;
+	}
 	if (!lightbox.classList.contains("open")) return;
 	if (event.key === "Escape") closeLightbox();
 	if (event.key === "ArrowLeft") moveLightbox(-1);
@@ -1086,7 +1728,8 @@ async function createHeroGroups(categoryKey, imagePath) {
 	const portraitPhotos = [];
 	const slides = [];
 	const dimensions = await Promise.all(photos.map((fileName) => {
-		const src = imagePath(fileName);
+		const fullSrc = imagePath(fileName);
+		const src = fullSrc;
 		if (!imageDimensionsCache.has(src)) {
 			imageDimensionsCache.set(src, new Promise((resolve) => {
 				const image = new Image();
@@ -1156,8 +1799,10 @@ async function bootGallery() {
 	document.body.setAttribute("aria-busy", "true");
 	try {
 		await loadCloudPhotos();
+		await loadDefaultCategorySettings();
 		const firstCategory = document.querySelector(".category-nav .category-button")?.dataset.category || "freestyle";
-		await renderCategory(firstCategory);
+		const activeCategory = await getActiveDefaultCategory(firstCategory);
+		await renderCategory(activeCategory);
 		const firstHeroGroup = heroTrack.querySelector(".hero-slide-group");
 		const initialImages = [
 			galleryTrack.querySelector(".photo-card.is-current .photo-placeholder"),
@@ -1183,14 +1828,29 @@ categoryButtons.forEach((button) => {
 	});
 });
 
-document.querySelector("#admin-toggle").addEventListener("click", () => {
+adminToggle.addEventListener("click", () => {
 	adminPanel.classList.add("open");
 	adminPanel.setAttribute("aria-hidden", "false");
+	document.body.classList.add("admin-open");
+	adminCloseButton.focus();
 });
 
-document.querySelector("#admin-close").addEventListener("click", () => {
-	adminPanel.classList.remove("open");
-	adminPanel.setAttribute("aria-hidden", "true");
+adminCloseButton.addEventListener("click", closeAdminPanel);
+adminTabButtons.forEach((button) => {
+	button.addEventListener("click", () => setAdminView(button.dataset.adminTab));
+	button.addEventListener("keydown", (event) => {
+		const currentIndex = [...adminTabButtons].indexOf(button);
+		let nextIndex;
+		if (event.key === "ArrowRight") nextIndex = (currentIndex + 1) % adminTabButtons.length;
+		else if (event.key === "ArrowLeft") nextIndex = (currentIndex - 1 + adminTabButtons.length) % adminTabButtons.length;
+		else if (event.key === "Home") nextIndex = 0;
+		else if (event.key === "End") nextIndex = adminTabButtons.length - 1;
+		else return;
+		event.preventDefault();
+		const nextTab = adminTabButtons[nextIndex];
+		nextTab.focus();
+		setAdminView(nextTab.dataset.adminTab);
+	});
 });
 
 loginForm.addEventListener("submit", async (event) => {
@@ -1219,11 +1879,48 @@ loginForm.addEventListener("submit", async (event) => {
 	adminDashboard.classList.remove("hidden");
 	uploadForm.classList.remove("hidden");
 	editForm.classList.remove("hidden");
+	adminLogoutButton.classList.remove("hidden");
+	setAdminView("overview");
 	adminStatus.textContent = "Sesión iniciada.";
 	await loadAdminStatistics();
 });
 
 statisticsRefresh.addEventListener("click", loadAdminStatistics);
+convertExistingPhotosButton.addEventListener("click", optimizeExistingPhotos);
+mergeCategoryButton.addEventListener("click", mergeCategories);
+mergeSourceSelect.addEventListener("change", renderMergeCategoryOptions);
+mergeTargetSelect.addEventListener("change", renderMergeCategoryOptions);
+presentationCategorySelect.addEventListener("change", renderCategoryPresentationForm);
+rotateDefaultCategoryToggle.addEventListener("change", renderDefaultCategoryRotationHelp);
+saveDefaultCategoryButton.addEventListener("click", saveDefaultCategorySettings);
+presentationLogoFile.addEventListener("change", () => {
+	const file = presentationLogoFile.files[0];
+	if (!file) {
+		renderCategoryPresentationForm();
+		return;
+	}
+	if (!file.type.startsWith("image/")) {
+		adminStatus.textContent = "El archivo del logo debe ser una imagen.";
+		presentationLogoFile.value = "";
+		return;
+	}
+	removeCurrentPresentationLogo = false;
+	if (presentationLogoPreviewUrl) URL.revokeObjectURL(presentationLogoPreviewUrl);
+	presentationLogoPreviewUrl = URL.createObjectURL(file);
+	presentationLogoPreviewImage.src = presentationLogoPreviewUrl;
+	presentationLogoPreviewImage.alt = `Vista previa del logo ${file.name}`;
+	presentationLogoPreviewImage.hidden = false;
+	presentationLogoPreviewMessage.hidden = true;
+	removePresentationLogoButton.hidden = true;
+});
+removePresentationLogoButton.addEventListener("click", () => {
+	removeCurrentPresentationLogo = true;
+	presentationLogoFile.value = "";
+	releasePresentationLogoPreview();
+	presentationLogoPreviewMessage.textContent = "El logo se quitará al guardar; se mostrará el título.";
+	removePresentationLogoButton.hidden = true;
+});
+savePresentationButton.addEventListener("click", saveCategoryPresentation);
 document.querySelector("#save-all-changes").addEventListener("click", saveAllAdminChanges);
 
 editCategorySelect.addEventListener("change", renderPhotoManager);
@@ -1259,7 +1956,7 @@ uploadForm.addEventListener("submit", async (event) => {
 		return readSelectedCameraModel(file, index, details);
 	}));
 	addCategoryToControls(category, categoryName);
-	adminStatus.textContent = "Subiendo fotos...";
+	adminStatus.textContent = "Convirtiendo fotos a WebP y subiendo...";
 
 	try {
 		const { data: existingPhotos, error: existingError } = await supabaseClient
@@ -1270,6 +1967,7 @@ uploadForm.addEventListener("submit", async (event) => {
 		const existingNames = new Set((existingPhotos || []).map((photo) => photo.file_name.toLowerCase()));
 		let nextSortOrder = Math.max(-1, ...(existingPhotos || []).map((photo) => Number(photo.sort_order ?? -1))) + 1;
 		let categoryOrder = existingPhotos?.length ? Number(existingPhotos[0].category_order) : null;
+		const categorySettings = cloudPhotos.find((photo) => photo.category === category);
 		if (categoryOrder === null) {
 			const { data: lastCategory, error: categoryOrderError } = await supabaseClient
 				.from("photos")
@@ -1294,11 +1992,31 @@ uploadForm.addEventListener("submit", async (event) => {
 			const details = selectedFileDetails.get(index) || { displayName: file.name, cameraModel: "", instagram: "" };
 			const displayName = details.displayName.trim() || file.name;
 			const instagram = instagramUrl(details.instagram);
-			const safeName = file.name.toLowerCase().replace(/[^a-z0-9._-]/g, "-");
-			const storagePath = `${category}/${Date.now()}-${safeName}`;
-			const { error: uploadError } = await supabaseClient.storage.from("gallery").upload(storagePath, file, { upsert: false });
+			const webpFile = await convertImageToWebP(file);
+			const safeName = webpFile.name.toLowerCase().replace(/[^a-z0-9._-]/g, "-");
+			const storagePath = `${category}/${Date.now()}-${index}-${safeName}`;
+			const { error: uploadError } = await supabaseClient.storage.from("gallery").upload(storagePath, webpFile, {
+				upsert: false,
+				cacheControl: "31536000",
+				contentType: "image/webp"
+			});
 			if (uploadError) throw uploadError;
-			const { error: insertError } = await supabaseClient.from("photos").insert({ category, category_name: categoryName, display_name: displayName, camera_model: details.cameraModel.trim() || null, instagram_url: instagram || null, file_name: file.name, storage_path: storagePath, sort_order: nextSortOrder, category_order: categoryOrder });
+			const photoRecord = {
+				category,
+				category_name: categoryName,
+				display_name: displayName,
+				camera_model: details.cameraModel.trim() || null,
+				instagram_url: instagram || null,
+				file_name: file.name,
+				storage_path: storagePath,
+				sort_order: nextSortOrder,
+				category_order: categoryOrder
+			};
+			if (categoryPresentationAvailable) {
+				photoRecord.category_title = categorySettings?.category_title || null;
+				photoRecord.category_logo_path = categorySettings?.category_logo_path || null;
+			}
+			const { error: insertError } = await supabaseClient.from("photos").insert(photoRecord);
 			if (insertError) throw insertError;
 			existingNames.add(file.name.toLowerCase());
 			nextSortOrder += 1;
@@ -1316,12 +2034,14 @@ uploadForm.addEventListener("submit", async (event) => {
 	}
 });
 
-document.querySelector("#logout-button").addEventListener("click", async () => {
+adminLogoutButton.addEventListener("click", async () => {
 	await supabaseClient?.auth.signOut();
 	adminDashboard.classList.add("hidden");
 	uploadForm.classList.add("hidden");
 	editForm.classList.add("hidden");
 	loginForm.classList.remove("hidden");
+	adminLogoutButton.classList.add("hidden");
+	setAdminView("overview");
 	adminStatus.textContent = "Sesión cerrada.";
 });
 
