@@ -451,27 +451,32 @@ uploadFiles.addEventListener("change", () => {
 
 function addCategoryToControls(categoryKey, categoryName) {
 	if (!categoryKey) return;
-	if (!categories[categoryKey]) categories[categoryKey] = { name: categoryName, folder: categoryKey, photos: [] };
+	const displayName = categoryName || categoryKey;
+	if (!categories[categoryKey]) categories[categoryKey] = { name: displayName, folder: categoryKey, photos: [] };
+	else categories[categoryKey].name = displayName;
 	const categoryNav = document.querySelector(".category-nav");
-	if (![...categoryNav.querySelectorAll(".category-button")].some((button) => button.dataset.category === categoryKey)) {
-		const categoryButton = document.createElement("button");
+	let categoryButton = categoryNav.querySelector(`.category-button[data-category="${CSS.escape(categoryKey)}"]`);
+	if (!categoryButton) {
+		categoryButton = document.createElement("button");
 		categoryButton.className = "category-button";
 		categoryButton.type = "button";
 		categoryButton.dataset.category = categoryKey;
-		categoryButton.textContent = categoryName;
 		categoryButton.addEventListener("click", () => renderCategory(categoryKey));
 		const mostLikedButton = categoryNav.querySelector(`[data-category="${MOST_LIKED_CATEGORY_KEY}"]`);
 		categoryNav.insertBefore(categoryButton, mostLikedButton);
 		requestAnimationFrame(updateCategoryNavOverflow);
 	}
+	categoryButton.textContent = displayName;
 	["#upload-category", "#edit-category"].forEach((selector) => {
 		const categorySelect = document.querySelector(selector);
-		if ([...categorySelect.options].some((option) => option.value === categoryKey)) return;
-		const categoryOption = document.createElement("option");
-		categoryOption.value = categoryKey;
-		categoryOption.dataset.category = categoryKey;
-		categoryOption.textContent = categoryName;
-		categorySelect.appendChild(categoryOption);
+		let categoryOption = [...categorySelect.options].find((option) => option.value === categoryKey);
+		if (!categoryOption) {
+			categoryOption = document.createElement("option");
+			categoryOption.value = categoryKey;
+			categoryOption.dataset.category = categoryKey;
+			categorySelect.appendChild(categoryOption);
+		}
+		categoryOption.textContent = displayName;
 	});
 }
 
